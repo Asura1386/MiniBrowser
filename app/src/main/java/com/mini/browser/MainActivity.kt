@@ -35,6 +35,7 @@ import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -47,6 +48,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.ByteArrayInputStream
 
 // Ikon digambar langsung dengan kode, jadi tidak perlu file gambar
 class IconView(ctx: Context, kind0: Int) : View(ctx) {
@@ -203,6 +205,18 @@ class MainActivity : Activity() {
         "Bing" to "https://www.bing.com/search?q="
     )
 
+    private val adDomains = listOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "googletagservices.com",
+        "google-analytics.com", "adservice.google.com", "2mdn.net", "adnxs.com", "taboola.com",
+        "outbrain.com", "criteo.com", "criteo.net", "pubmatic.com", "rubiconproject.com", "openx.net",
+        "advertising.com", "moatads.com", "scorecardresearch.com", "amazon-adsystem.com", "mgid.com",
+        "popads.net", "popcash.net", "propellerads.com", "adsterra.com", "exoclick.com", "juicyads.com",
+        "trafficjunky.net", "onclickads.net", "admob.com", "applovin.com", "adcolony.com", "ironsrc.com",
+        "inmobi.com", "smaato.net", "mopub.com", "chartboost.com", "vungle.com", "revcontent.com",
+        "zedo.com", "adform.net", "adroll.com", "yieldmo.com", "teads.tv", "smartadserver.com",
+        "casalemedia.com", "bidswitch.net", "adsrvr.org", "quantserve.com", "media.net"
+    )
+
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -320,6 +334,7 @@ class MainActivity : Activity() {
                 t.loading = false
                 updateUi()
             } else {
+                applyUA(t.web)
                 t.web.reload()
             }
         }
@@ -524,8 +539,15 @@ class MainActivity : Activity() {
     // ---------- WebView ----------
 
     private fun applyUA(w: WebView) {
-        val ua = prefs.getString("ua_str", "") ?: ""
-        val desktop = prefs.getBoolean("ua_desktop", false)
+        var ua = prefs.getString("ua_str", "") ?: ""
+        var desktop = prefs.getBoolean("ua_desktop", false)
+        if (prefs.getString("ua_mode", "") == "file") {
+            val lines = (prefs.getString("ua_file", "") ?: "").split("\n").filter { it.isNotBlank() }
+            if (lines.isNotEmpty()) {
+                ua = lines.random()
+                desktop = !ua.contains("Mobile")
+            }
+        }
         w.settings.userAgentString = ua
         w.settings.useWideViewPort = true
         w.settings.loadWithOverviewMode = desktop
@@ -561,6 +583,16 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                 }
                 return true
+            }
+
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                if (adOn() && request != null) {
+                    val h = request.url.host ?: ""
+                    if (isAd(h)) {
+                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -665,6 +697,9 @@ class MainActivity : Activity() {
         if (requestCode == 100) {
             fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             fileCb = null
+        } else if (requestCode == 101) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) readUAFile(uri)
         } else {
             super.onActivityResult(requestCode, resultCode, data)
         }
@@ -737,6 +772,9 @@ class MainActivity : Activity() {
             "Bookmark",
             "User agent: " + (prefs.getString("ua_name", "Default (bawaan)") ?: ""),
             "Mesin pencari: " + engines[engineIdx()].first,
+            "Ad block: " + (if (adOn()) "ON" else "OFF"),
+            "Salin cookies",
+            "Muat cookies",
             "Salin tautan",
             "Bagikan",
             "Hapus data browsing",
@@ -749,10 +787,13 @@ class MainActivity : Activity() {
                 2 -> showBookmarks()
                 3 -> showUA()
                 4 -> showEngine()
-                5 -> if (cur().home) toast("Buka halaman dulu") else copy(cur().url)
-                6 -> if (cur().home) toast("Buka halaman dulu") else share(cur().url)
-                7 -> clearData()
-                8 -> finish()
+                5 -> toggleAdBlock()
+                6 -> copyCookies()
+                7 -> askLoadCookies()
+                8 -> if (cur().home) toast("Buka halaman dulu") else copy(cur().url)
+                9 -> if (cur().home) toast("Buka halaman dulu") else share(cur().url)
+                10 -> clearData()
+                11 -> finish()
             }
         }.show()
     }
@@ -778,6 +819,99 @@ class MainActivity : Activity() {
             t.web.clearHistory()
         }
         toast("Data browsing dihapus")
+    }
+
+    // ---------- Ad block, UA dari file, cookies ----------
+
+    private fun adOn(): Boolean = prefs.getBoolean("adblock", true)
+
+    private fun isAd(h: String): Boolean {
+        val host = h.lowercase()
+        if (host.startsWith("ads.") || host.startsWith("adserver.")) return true
+        return adDomains.any { host == it || host.endsWith(".$it") }
+    }
+
+    private fun toggleAdBlock() {
+        prefs.edit().putBoolean("adblock", !adOn()).apply()
+        toast("Ad block " + (if (adOn()) "ON" else "OFF"))
+        if (!cur().home) cur().web.reload()
+    }
+
+    private fun pickUAFile() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "*/*"
+        try {
+            startActivityForResult(i, 101)
+        } catch (e: Exception) {
+            toast("Pemilih file tidak tersedia")
+        }
+    }
+
+    private fun readUAFile(uri: Uri) {
+        try {
+            val txt = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+            val lines = txt.split("\n").map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+            if (lines.isEmpty()) {
+                toast("File kosong")
+                return
+            }
+            prefs.edit().putString("ua_mode", "file")
+                .putString("ua_name", "File .txt (" + lines.size + " UA)")
+                .putString("ua_file", lines.joinToString("\n")).apply()
+            for (t in tabs) applyUA(t.web)
+            toast(lines.size.toString() + " UA dimuat, ganti tiap refresh")
+        } catch (e: Exception) {
+            toast("Gagal membaca file")
+        }
+    }
+
+    private fun copyCookies() {
+        val t = cur()
+        if (t.home) {
+            toast("Buka situsnya dulu")
+            return
+        }
+        val c = CookieManager.getInstance().getCookie(t.url)
+        if (c.isNullOrEmpty()) {
+            toast("Tidak ada cookies")
+            return
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("cookies", c))
+        toast("Cookies " + hostOf(t.url) + " disalin")
+    }
+
+    private fun askLoadCookies() {
+        val t = cur()
+        if (t.home) {
+            toast("Buka situsnya dulu, lalu muat cookies")
+            return
+        }
+        val et = EditText(this)
+        et.setTextColor(Color.WHITE)
+        et.hint = "nama=nilai; nama2=nilai2"
+        et.minLines = 4
+        et.gravity = Gravity.TOP
+        AlertDialog.Builder(this)
+            .setTitle("Muat cookies untuk " + hostOf(t.url))
+            .setView(et)
+            .setPositiveButton("Muat") { _, _ ->
+                val cm = CookieManager.getInstance()
+                var n = 0
+                for (part in et.text.toString().split(";", "\n")) {
+                    val p = part.trim()
+                    if (p.contains("=")) {
+                        cm.setCookie(t.url, "$p; Path=/")
+                        n++
+                    }
+                }
+                cm.flush()
+                toast("$n cookies dimuat")
+                t.web.reload()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     // ---------- Bookmark ----------
@@ -868,7 +1002,8 @@ class MainActivity : Activity() {
     // ---------- User agent & mesin pencari ----------
 
     private fun setUA(name: String, ua: String, desktop: Boolean) {
-        prefs.edit().putString("ua_name", name).putString("ua_str", ua).putBoolean("ua_desktop", desktop).apply()
+        prefs.edit().putString("ua_name", name).putString("ua_str", ua)
+            .putBoolean("ua_desktop", desktop).putString("ua_mode", "").apply()
         for (t in tabs) applyUA(t.web)
         if (!cur().home) cur().web.reload()
         toast("User agent: $name")
@@ -880,6 +1015,7 @@ class MainActivity : Activity() {
         for (u in uaList) names.add(u.name)
         names.add("Acak (random)")
         names.add("Custom (ketik sendiri)")
+        names.add("Dari file .txt (acak tiap refresh)")
         val now = prefs.getString("ua_name", "Default (bawaan)") ?: ""
         AlertDialog.Builder(this)
             .setTitle("User Agent")
@@ -895,7 +1031,8 @@ class MainActivity : Activity() {
                         val u = uaList.random()
                         setUA(u.name, u.ua, u.desktop)
                     }
-                    else -> askCustomUA()
+                    i == uaList.size + 2 -> askCustomUA()
+                    else -> pickUAFile()
                 }
             }
             .setNegativeButton("Batal", null)
