@@ -53,6 +53,9 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -208,6 +211,7 @@ class MainActivity : Activity() {
         var loading = false
         var progress = 0
         var icon: Bitmap? = null
+        val handlers = ArrayList<ScriptHandler>()
     }
 
     private class UA(val name: String, val ua: String, val desktop: Boolean)
@@ -612,6 +616,7 @@ class MainActivity : Activity() {
         val t = Tab(createWebView())
         tabs.add(t)
         curIdx = tabs.size - 1
+        registerStart(t)
         if (url.isNotEmpty()) {
             t.home = false
             t.url = url
@@ -1185,6 +1190,7 @@ class MainActivity : Activity() {
                         s.put("excludes", c.optJSONArray("exclude_matches") ?: JSONArray())
                         s.put("js", js.toString())
                         s.put("css", css.toString())
+                        s.put("start", c.optString("run_at", "document_idle") == "document_start")
                         scripts.put(s)
                     }
                 }
@@ -1193,6 +1199,7 @@ class MainActivity : Activity() {
                 val text = String(bytes, Charsets.UTF_8)
                 val matches = JSONArray()
                 val excludes = JSONArray()
+                var startRun = false
                 var inHead = false
                 for (line in text.lines()) {
                     val t = line.trim()
@@ -1209,6 +1216,7 @@ class MainActivity : Activity() {
                         "name" -> name = v
                         "match", "include" -> matches.put(v)
                         "exclude", "exclude-match" -> excludes.put(v)
+                        "run-at" -> if (v == "document-start") startRun = true
                     }
                 }
                 if (matches.length() == 0) matches.put("<all_urls>")
@@ -1217,6 +1225,7 @@ class MainActivity : Activity() {
                 s.put("excludes", excludes)
                 s.put("js", text)
                 s.put("css", "")
+                s.put("start", startRun)
                 scripts.put(s)
             }
             if (scripts.length() == 0) {
@@ -1230,6 +1239,7 @@ class MainActivity : Activity() {
             e.put("scripts", scripts)
             saveExt(e)
             loadExts()
+            refreshStart()
             toast("Terpasang: $name")
         } catch (ex: Exception) {
             toast("Gagal memasang: " + (ex.message ?: ""))
@@ -1292,13 +1302,110 @@ class MainActivity : Activity() {
         return false
     }
 
-    private fun injectExts(w: WebView, url: String) {
-        if (!url.startsWith("http")) return
+    // Skrip yang jalan sebelum halaman dimuat (run_at: document_start)
+    private fun startSupported(): Boolean =
+        WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+
+    private fun registerStart(t: Tab) {
+        for (h in t.handlers) {
+            try {
+                h.remove()
+            } catch (e: Exception) {
+            }
+        }
+        t.handlers.clear()
+        if (!startSupported()) return
         for (e in exts) {
             if (!e.optBoolean("enabled", true)) continue
             val arr = e.optJSONArray("scripts") ?: continue
             for (i in 0 until arr.length()) {
                 val s = arr.optJSONObject(i) ?: continue
+                if (!s.optBoolean("start", false)) continue
+                try {
+                    t.handlers.add(WebViewCompat.addDocumentStartJavaScript(t.web, startJs(s), setOf("*")))
+                } catch (ex: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun refreshStart() {
+        for (t in tabs) registerStart(t)
+        if (tabs.isNotEmpty() && !cur().home) cur().web.reload()
+    }
+
+    private fun escRe(s: String): String {
+        val special = "\\^\$.|?*+()[]{}/"
+        val sb = StringBuilder()
+        for (ch in s) {
+            if (special.indexOf(ch) >= 0) sb.append('\\')
+            sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun patternRegex(p: String): String {
+        if (p.isEmpty()) return ""
+        if (p == "<all_urls>") return "^https?://"
+        if (p.length > 2 && p.startsWith("/") && p.endsWith("/")) return p.substring(1, p.length - 1)
+        val m = Regex("^(\\*|https?|file)://([^/]*)(/.*)$").find(p)
+        if (m == null) return "^" + escRe(p).replace("\\*", ".*") + "\$"
+        val scheme = m.groupValues[1]
+        val host = m.groupValues[2]
+        val path = m.groupValues[3]
+        val sb = StringBuilder("^")
+        sb.append(if (scheme == "*") "https?" else escRe(scheme))
+        sb.append(":\\/\\/")
+        if (host == "*") {
+            sb.append("[^/]*")
+        } else if (host.startsWith("*.")) {
+            sb.append("([^/]*\\.)?").append(escRe(host.substring(2)))
+        } else {
+            sb.append(escRe(host))
+        }
+        sb.append(escRe(path).replace("\\*", ".*"))
+        sb.append("\$")
+        return sb.toString()
+    }
+
+    private fun matchJs(arr: JSONArray?): String {
+        if (arr == null || arr.length() == 0) return "false"
+        val parts = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val src = patternRegex(arr.optString(i))
+            if (src.isNotEmpty()) parts.add("new RegExp(" + JSONObject.quote(src) + ",'i').test(H)")
+        }
+        return if (parts.isEmpty()) "false" else parts.joinToString("||")
+    }
+
+    private fun startJs(s: JSONObject): String {
+        val css = s.optString("css", "")
+        val js = s.optString("js", "")
+        val sb = StringBuilder()
+        sb.append("(function(){var H=location.href;")
+        sb.append("if(!(").append(matchJs(s.optJSONArray("matches"))).append("))return;")
+        sb.append("if(").append(matchJs(s.optJSONArray("excludes"))).append(")return;")
+        if (css.isNotEmpty()) {
+            sb.append("try{var st=document.createElement('style');st.textContent=")
+                .append(JSONObject.quote(css))
+                .append(";(document.head||document.documentElement).appendChild(st);}catch(e){}")
+        }
+        if (js.isNotEmpty()) {
+            sb.append(extShim).append("try{\n").append(js).append("\n}catch(e){}")
+        }
+        sb.append("})();")
+        return sb.toString()
+    }
+
+    private fun injectExts(w: WebView, url: String) {
+        if (!url.startsWith("http")) return
+        val skipStart = startSupported()
+        for (e in exts) {
+            if (!e.optBoolean("enabled", true)) continue
+            val arr = e.optJSONArray("scripts") ?: continue
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i) ?: continue
+                if (skipStart && s.optBoolean("start", false)) continue
                 if (!matchesAny(s.optJSONArray("matches"), url)) continue
                 if (matchesAny(s.optJSONArray("excludes"), url)) continue
                 val css = s.optString("css", "")
@@ -1353,6 +1460,7 @@ class MainActivity : Activity() {
                 row.setOnClickListener {
                     e.put("enabled", !on)
                     saveExt(e)
+                    refreshStart()
                     dlg.dismiss()
                     showExts()
                 }
@@ -1360,6 +1468,7 @@ class MainActivity : Activity() {
                 x.setOnClickListener {
                     File(extDir(), e.optString("id") + ".json").delete()
                     loadExts()
+                    refreshStart()
                     dlg.dismiss()
                     showExts()
                 }
