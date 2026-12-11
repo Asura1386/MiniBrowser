@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -18,16 +19,20 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -48,7 +53,11 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.zip.ZipInputStream
 
 // Ikon digambar langsung dengan kode, jadi tidak perlu file gambar
 class IconView(ctx: Context, kind0: Int) : View(ctx) {
@@ -62,6 +71,10 @@ class IconView(ctx: Context, kind0: Int) : View(ctx) {
         const val STOP = 6
         const val SEARCH = 7
         const val SHIELD = 8
+        const val PLUS = 9
+        const val ARROWUL = 10
+        const val PASTE = 11
+        const val WINDOW = 12
     }
 
     var kind: Int = kind0
@@ -163,6 +176,25 @@ class IconView(ctx: Context, kind0: Int) : View(ctx) {
                 path.lineTo(cx + s * 0.4f, cy - s * 0.2f)
                 c.drawPath(path, line)
             }
+            PLUS -> {
+                c.drawLine(cx - s, cy, cx + s, cy, line)
+                c.drawLine(cx, cy - s, cx, cy + s, line)
+            }
+            ARROWUL -> {
+                c.drawLine(cx + s * 0.7f, cy + s * 0.7f, cx - s * 0.7f, cy - s * 0.7f, line)
+                path.moveTo(cx + s * 0.3f, cy - s * 0.7f)
+                path.lineTo(cx - s * 0.7f, cy - s * 0.7f)
+                path.lineTo(cx - s * 0.7f, cy + s * 0.3f)
+                c.drawPath(path, line)
+            }
+            PASTE -> {
+                c.drawRoundRect(cx - s * 0.75f, cy - s * 0.8f, cx + s * 0.75f, cy + s, s * 0.2f, s * 0.2f, line)
+                c.drawRoundRect(cx - s * 0.35f, cy - s * 1.05f, cx + s * 0.35f, cy - s * 0.55f, s * 0.15f, s * 0.15f, line)
+            }
+            WINDOW -> {
+                c.drawRoundRect(cx - s, cy - s * 0.8f, cx + s, cy + s * 0.8f, s * 0.25f, s * 0.25f, line)
+                c.drawLine(cx - s, cy - s * 0.25f, cx + s, cy - s * 0.25f, line)
+            }
         }
     }
 }
@@ -175,6 +207,7 @@ class MainActivity : Activity() {
         var home = true
         var loading = false
         var progress = 0
+        var icon: Bitmap? = null
     }
 
     private class UA(val name: String, val ua: String, val desktop: Boolean)
@@ -217,6 +250,14 @@ class MainActivity : Activity() {
         "casalemedia.com", "bidswitch.net", "adsrvr.org", "quantserve.com", "media.net"
     )
 
+    // Pembungkus kecil agar skrip ekstensi/userscript punya objek chrome dan GM_* dasar
+    private val extShim =
+        "var chrome={runtime:{id:'ext',getURL:function(p){return p},sendMessage:function(){},onMessage:{addListener:function(){}}},storage:{local:{get:function(k,cb){if(cb)cb({})},set:function(o,cb){if(cb)cb()}}}};chrome.storage.sync=chrome.storage.local;" +
+        "var GM_addStyle=function(c){var s=document.createElement('style');s.textContent=c;document.head.appendChild(s);return s};" +
+        "var GM_getValue=function(k,d){try{var v=localStorage.getItem('gm_'+k);return v===null?d:JSON.parse(v)}catch(e){return d}};" +
+        "var GM_setValue=function(k,v){try{localStorage.setItem('gm_'+k,JSON.stringify(v))}catch(e){}};" +
+        "var GM_log=function(){console.log.apply(console,arguments)};var unsafeWindow=window;"
+
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -225,6 +266,9 @@ class MainActivity : Activity() {
     private lateinit var main: LinearLayout
     private lateinit var content: FrameLayout
     private lateinit var homeView: LinearLayout
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var sugBox: LinearLayout
+    private lateinit var editActions: LinearLayout
     private lateinit var leftIcon: IconView
     private lateinit var refreshIcon: IconView
     private lateinit var tabBtn: IconView
@@ -233,6 +277,7 @@ class MainActivity : Activity() {
     private lateinit var bar: ProgressBar
 
     private val tabs = ArrayList<Tab>()
+    private val exts = ArrayList<JSONObject>()
     private var curIdx = 0
     private var customView: View? = null
     private var customCb: WebChromeClient.CustomViewCallback? = null
@@ -267,6 +312,7 @@ class MainActivity : Activity() {
         root.addView(main, FrameLayout.LayoutParams(MATCH, MATCH))
 
         buildTopBar()
+        buildSug()
 
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
         bar.max = 100
@@ -281,6 +327,7 @@ class MainActivity : Activity() {
         buildHome()
         setContentView(root)
 
+        loadExts()
         CookieManager.getInstance().setAcceptCookie(true)
         newTab(intent?.dataString ?: "")
     }
@@ -323,8 +370,33 @@ class MainActivity : Activity() {
             true
         }
         edit.setOnFocusChangeListener { _, has -> if (!has) endEdit() }
+        edit.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                if (edit.visibility == View.VISIBLE) refreshSuggestions(s?.toString() ?: "")
+            }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
         mid.addView(edit, FrameLayout.LayoutParams(MATCH, MATCH))
         top.addView(mid, LinearLayout.LayoutParams(0, dp(52), 1f))
+
+        editActions = LinearLayout(this)
+        editActions.orientation = LinearLayout.HORIZONTAL
+        editActions.visibility = View.GONE
+        val clear = IconView(this, IconView.STOP)
+        clear.setOnClickListener { edit.setText("") }
+        val paste = IconView(this, IconView.PASTE)
+        paste.setOnClickListener { pasteIntoEdit() }
+        val go = IconView(this, IconView.FORWARD)
+        go.setOnClickListener {
+            val s = edit.text.toString()
+            endEdit()
+            loadInput(s)
+        }
+        editActions.addView(clear, LinearLayout.LayoutParams(dp(40), dp(52)))
+        editActions.addView(paste, LinearLayout.LayoutParams(dp(40), dp(52)))
+        editActions.addView(go, LinearLayout.LayoutParams(dp(40), dp(52)))
+        top.addView(editActions, LinearLayout.LayoutParams(WRAP, dp(52)))
 
         refreshIcon = IconView(this, IconView.REFRESH)
         refreshIcon.setOnClickListener {
@@ -343,12 +415,24 @@ class MainActivity : Activity() {
         main.addView(top, LinearLayout.LayoutParams(MATCH, dp(52)))
     }
 
+    private fun buildSug() {
+        sugBox = LinearLayout(this)
+        sugBox.orientation = LinearLayout.VERTICAL
+        val bg = GradientDrawable()
+        bg.setColor(Color.BLACK)
+        val r = dp(20).toFloat()
+        bg.setCornerRadii(floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r))
+        sugBox.background = bg
+        sugBox.visibility = View.GONE
+        main.addView(sugBox, LinearLayout.LayoutParams(MATCH, WRAP))
+    }
+
     private fun buildBottomBar() {
-        val b = LinearLayout(this)
-        b.orientation = LinearLayout.HORIZONTAL
+        bottomBar = LinearLayout(this)
+        bottomBar.orientation = LinearLayout.HORIZONTAL
         fun add(v: IconView, click: () -> Unit) {
             v.setOnClickListener { click() }
-            b.addView(v, LinearLayout.LayoutParams(0, MATCH, 1f))
+            bottomBar.addView(v, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
         add(IconView(this, IconView.BACK)) { goBackNav(false) }
         add(IconView(this, IconView.FORWARD)) { goForward() }
@@ -356,7 +440,7 @@ class MainActivity : Activity() {
         tabBtn = IconView(this, IconView.TABS)
         add(tabBtn) { showTabs() }
         add(IconView(this, IconView.MENU)) { showMenu() }
-        main.addView(b, LinearLayout.LayoutParams(MATCH, dp(56)))
+        main.addView(bottomBar, LinearLayout.LayoutParams(MATCH, dp(56)))
     }
 
     private fun buildHome() {
@@ -395,9 +479,10 @@ class MainActivity : Activity() {
 
     private fun updateUi() {
         val t = cur()
-        leftIcon.kind = if (t.home) IconView.SEARCH else IconView.SHIELD
+        val editing = edit.visibility == View.VISIBLE
+        leftIcon.kind = if (editing) IconView.SEARCH else if (t.home) IconView.SEARCH else IconView.SHIELD
         titleView.text = if (t.home) "Beranda" else if (t.title.isNotEmpty()) t.title else hostOf(t.url)
-        refreshIcon.visibility = if (t.home) View.INVISIBLE else View.VISIBLE
+        refreshIcon.visibility = if (editing) View.GONE else if (t.home) View.INVISIBLE else View.VISIBLE
         refreshIcon.kind = if (t.loading) IconView.STOP else IconView.REFRESH
         bar.visibility = if (t.loading && !t.home) View.VISIBLE else View.GONE
         bar.progress = t.progress
@@ -416,21 +501,109 @@ class MainActivity : Activity() {
         updateUi()
     }
 
+    // ---------- Mode ketik alamat ----------
+
     private fun startEdit() {
         titleView.visibility = View.GONE
         edit.visibility = View.VISIBLE
+        editActions.visibility = View.VISIBLE
+        refreshIcon.visibility = View.GONE
+        bottomBar.visibility = View.GONE
+        sugBox.visibility = View.VISIBLE
+        leftIcon.kind = IconView.SEARCH
         edit.setText(if (cur().home) "" else cur().url)
         edit.requestFocus()
         edit.selectAll()
+        refreshSuggestions(edit.text.toString())
         edit.post { imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT) }
     }
 
     private fun endEdit() {
         if (edit.visibility != View.VISIBLE) return
         edit.visibility = View.GONE
+        editActions.visibility = View.GONE
+        sugBox.visibility = View.GONE
+        bottomBar.visibility = View.VISIBLE
         titleView.visibility = View.VISIBLE
         edit.clearFocus()
         imm.hideSoftInputFromWindow(edit.windowToken, 0)
+        updateUi()
+    }
+
+    private fun pasteIntoEdit() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        if (txt.isNotEmpty()) {
+            edit.setText(txt)
+            edit.setSelection(edit.text.length)
+        } else {
+            toast("Clipboard kosong")
+        }
+    }
+
+    private fun refreshSuggestions(q0: String) {
+        sugBox.removeAllViews()
+        val q = q0.trim()
+        val t = cur()
+        if (q.isEmpty() || (!t.home && q == t.url)) {
+            if (!t.home) {
+                val title = if (t.title.isNotEmpty()) t.title else hostOf(t.url)
+                sugBox.addView(sugRow(IconView.WINDOW, title, t.url, t.url) { endEdit() })
+            }
+            return
+        }
+        sugBox.addView(sugRow(IconView.SEARCH, q, "Cari dengan " + engines[engineIdx()].first, null) {
+            endEdit()
+            loadInput(q)
+        })
+        var n = 0
+        for (b in loadBookmarks()) {
+            if (n >= 3) break
+            if (b.first.contains(q, true) || b.second.contains(q, true)) {
+                sugBox.addView(sugRow(IconView.WINDOW, b.first, b.second, b.second) {
+                    endEdit()
+                    loadInput(b.second)
+                })
+                n++
+            }
+        }
+    }
+
+    private fun sugRow(icon: Int, title: String, sub: String?, fill: String?, onClick: () -> Unit): View {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(dp(6), dp(4), dp(2), dp(4))
+        row.addView(IconView(this, icon), LinearLayout.LayoutParams(dp(44), dp(44)))
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        val t1 = TextView(this)
+        t1.text = title
+        t1.maxLines = 1
+        t1.ellipsize = TextUtils.TruncateAt.END
+        t1.textSize = 16f
+        t1.setTextColor(Color.WHITE)
+        col.addView(t1)
+        if (sub != null) {
+            val t2 = TextView(this)
+            t2.text = sub
+            t2.maxLines = 1
+            t2.ellipsize = TextUtils.TruncateAt.END
+            t2.textSize = 13f
+            t2.setTextColor(0xFF9E9E9E.toInt())
+            col.addView(t2)
+        }
+        row.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f))
+        if (fill != null) {
+            val a = IconView(this, IconView.ARROWUL)
+            a.setOnClickListener {
+                edit.setText(fill)
+                edit.setSelection(edit.text.length)
+            }
+            row.addView(a, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
+        row.setOnClickListener { onClick() }
+        return row
     }
 
     // ---------- Tab & navigasi ----------
@@ -599,6 +772,7 @@ class MainActivity : Activity() {
                 val t = findTab(view) ?: return
                 t.loading = true
                 t.progress = 5
+                t.icon = null
                 if (url != null) t.url = url
                 if (t === cur()) updateUi()
             }
@@ -610,6 +784,7 @@ class MainActivity : Activity() {
                 if (url != null) t.url = url
                 t.title = view?.title ?: ""
                 if (t === cur()) updateUi()
+                if (view != null && url != null) injectExts(view, url)
             }
         }
 
@@ -624,6 +799,11 @@ class MainActivity : Activity() {
                 val t = findTab(view) ?: return
                 t.title = title ?: ""
                 if (t === cur()) updateUi()
+            }
+
+            override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                val t = findTab(view) ?: return
+                t.icon = icon
             }
 
             override fun onShowCustomView(view: View?, callback: WebChromeClient.CustomViewCallback?) {
@@ -700,6 +880,12 @@ class MainActivity : Activity() {
         } else if (requestCode == 101) {
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) readUAFile(uri)
+        } else if (requestCode == 102) {
+            val uri = data?.data
+            if (resultCode == RESULT_OK && uri != null) {
+                installExt(uri)
+                showExts()
+            }
         } else {
             super.onActivityResult(requestCode, resultCode, data)
         }
@@ -721,81 +907,154 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- Dialog ----------
+    // ---------- Panel dari bawah (tab & menu) ----------
 
-    private fun showTabs() {
+    private fun newSheet(): Pair<Dialog, LinearLayout> {
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
-        val scroll = ScrollView(this)
-        scroll.addView(box)
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("Tab (" + tabs.size + ")")
-            .setView(scroll)
-            .setPositiveButton("Tab baru") { _, _ -> newTab() }
-            .setNegativeButton("Tutup", null)
-            .create()
+        val bg = GradientDrawable()
+        bg.setColor(0xFF111111.toInt())
+        val r = dp(20).toFloat()
+        bg.setCornerRadii(floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f))
+        box.background = bg
+        box.setPadding(0, dp(8), 0, dp(4))
+        dlg.setContentView(box)
+        dlg.setCanceledOnTouchOutside(true)
+        val w = dlg.window
+        if (w != null) {
+            w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            w.setLayout(MATCH, WRAP)
+            val lp = w.attributes
+            lp.gravity = Gravity.BOTTOM
+            lp.y = dp(56)
+            lp.windowAnimations = android.R.style.Animation_InputMethod
+            w.attributes = lp
+        }
+        return Pair(dlg, box)
+    }
+
+    private fun addScroll(box: LinearLayout, list: LinearLayout, contentPx: Int) {
+        val sc = ScrollView(this)
+        sc.addView(list)
+        val maxH = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+        box.addView(sc, LinearLayout.LayoutParams(MATCH, minOf(contentPx, maxH)))
+    }
+
+    private fun tabIcon(t: Tab): View {
+        val ic = t.icon
+        if (ic != null) {
+            val iv = ImageView(this)
+            iv.setImageBitmap(ic)
+            return iv
+        }
+        val tv = TextView(this)
+        tv.text = if (t.home) "B" else hostOf(t.url).replace("www.", "").take(1).uppercase()
+        tv.gravity = Gravity.CENTER
+        tv.textSize = 14f
+        tv.setTextColor(Color.WHITE)
+        val g = GradientDrawable()
+        g.shape = GradientDrawable.OVAL
+        g.setColor(0xFF3A3A3A.toInt())
+        tv.background = g
+        return tv
+    }
+
+    private fun showTabs() {
+        val (dlg, box) = newSheet()
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
         for (i in tabs.indices) {
             val t = tabs[i]
             val row = LinearLayout(this)
             row.orientation = LinearLayout.HORIZONTAL
             row.gravity = Gravity.CENTER_VERTICAL
-            row.setPadding(dp(16), dp(6), dp(8), dp(6))
+            row.setPadding(dp(16), 0, dp(8), 0)
+            row.addView(tabIcon(t), LinearLayout.LayoutParams(dp(28), dp(28)))
             val tv = TextView(this)
             tv.text = if (t.home) "Beranda" else if (t.title.isNotEmpty()) t.title else hostOf(t.url)
             tv.maxLines = 1
             tv.ellipsize = TextUtils.TruncateAt.END
-            tv.textSize = 15f
-            tv.setTextColor(if (i == curIdx) 0xFF4C8DFF.toInt() else Color.WHITE)
-            tv.setPadding(0, dp(10), 0, dp(10))
-            tv.setOnClickListener {
+            tv.textSize = 16f
+            tv.gravity = Gravity.CENTER_VERTICAL
+            tv.setPadding(dp(14), 0, dp(8), 0)
+            tv.setTextColor(if (i == curIdx) 0xFF8AB4F8.toInt() else Color.WHITE)
+            row.addView(tv, LinearLayout.LayoutParams(0, MATCH, 1f))
+            row.setOnClickListener {
                 curIdx = i
                 showCurrent()
                 dlg.dismiss()
             }
-            row.addView(tv, LinearLayout.LayoutParams(0, WRAP, 1f))
             val x = IconView(this, IconView.STOP)
             x.setOnClickListener {
-                closeTab(i)
                 dlg.dismiss()
+                closeTab(i)
                 showTabs()
             }
-            row.addView(x, LinearLayout.LayoutParams(dp(40), dp(40)))
-            box.addView(row)
+            row.addView(x, LinearLayout.LayoutParams(dp(44), dp(44)))
+            list.addView(row, LinearLayout.LayoutParams(MATCH, dp(52)))
         }
+        addScroll(box, list, tabs.size * dp(52))
+        val plus = IconView(this, IconView.PLUS)
+        plus.setOnClickListener {
+            dlg.dismiss()
+            newTab()
+        }
+        box.addView(plus, LinearLayout.LayoutParams(MATCH, dp(52)))
         dlg.show()
     }
 
     private fun showMenu() {
-        val items = arrayOf(
-            "Tab baru",
-            "Tambah bookmark",
-            "Bookmark",
-            "User agent: " + (prefs.getString("ua_name", "Default (bawaan)") ?: ""),
-            "Mesin pencari: " + engines[engineIdx()].first,
-            "Ad block: " + (if (adOn()) "ON" else "OFF"),
-            "Salin cookies",
-            "Muat cookies",
-            "Salin tautan",
-            "Bagikan",
-            "Hapus data browsing",
-            "Keluar"
-        )
-        AlertDialog.Builder(this).setItems(items) { _, i ->
-            when (i) {
-                0 -> newTab()
-                1 -> addBookmark()
-                2 -> showBookmarks()
-                3 -> showUA()
-                4 -> showEngine()
-                5 -> toggleAdBlock()
-                6 -> copyCookies()
-                7 -> askLoadCookies()
-                8 -> if (cur().home) toast("Buka halaman dulu") else copy(cur().url)
-                9 -> if (cur().home) toast("Buka halaman dulu") else share(cur().url)
-                10 -> clearData()
-                11 -> finish()
+        val (dlg, box) = newSheet()
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
+        var count = 0
+        fun item(label: String, value: String, act: () -> Unit) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(dp(20), 0, dp(20), 0)
+            val l = TextView(this)
+            l.text = label
+            l.textSize = 16f
+            l.setTextColor(Color.WHITE)
+            l.gravity = Gravity.CENTER_VERTICAL
+            row.addView(l, LinearLayout.LayoutParams(0, MATCH, 1f))
+            if (value.isNotEmpty()) {
+                val v = TextView(this)
+                v.text = value
+                v.textSize = 13f
+                v.maxLines = 1
+                v.maxWidth = dp(170)
+                v.ellipsize = TextUtils.TruncateAt.END
+                v.gravity = Gravity.CENTER_VERTICAL
+                v.setTextColor(0xFF8AB4F8.toInt())
+                row.addView(v, LinearLayout.LayoutParams(WRAP, MATCH))
             }
-        }.show()
+            row.setOnClickListener {
+                dlg.dismiss()
+                act()
+            }
+            list.addView(row, LinearLayout.LayoutParams(MATCH, dp(50)))
+            count++
+        }
+        val extOn = exts.count { it.optBoolean("enabled", true) }
+        item("Tab baru", "") { newTab() }
+        item("Tambah bookmark", "") { addBookmark() }
+        item("Bookmark", "") { showBookmarks() }
+        item("Ekstensi", "$extOn aktif") { showExts() }
+        item("User agent", prefs.getString("ua_name", "Default (bawaan)") ?: "") { showUA() }
+        item("Mesin pencari", engines[engineIdx()].first) { showEngine() }
+        item("Ad block", if (adOn()) "ON" else "OFF") { toggleAdBlock() }
+        item("Salin cookies", "") { copyCookies() }
+        item("Muat cookies", "") { askLoadCookies() }
+        item("Salin tautan", "") { if (cur().home) toast("Buka halaman dulu") else copy(cur().url) }
+        item("Bagikan", "") { if (cur().home) toast("Buka halaman dulu") else share(cur().url) }
+        item("Hapus data browsing", "") { clearData() }
+        item("Keluar", "") { finish() }
+        addScroll(box, list, count * dp(50))
+        dlg.show()
     }
 
     private fun copy(text: String) {
@@ -819,6 +1078,307 @@ class MainActivity : Activity() {
             t.web.clearHistory()
         }
         toast("Data browsing dihapus")
+    }
+
+    // ---------- Ekstensi (content script & userscript) ----------
+
+    private fun extDir(): File {
+        val d = File(filesDir, "ext")
+        if (!d.exists()) d.mkdirs()
+        return d
+    }
+
+    private fun loadExts() {
+        exts.clear()
+        val fs = extDir().listFiles() ?: return
+        for (f in fs.sortedBy { it.name }) {
+            try {
+                exts.add(JSONObject(f.readText()))
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun saveExt(e: JSONObject) {
+        File(extDir(), e.optString("id") + ".json").writeText(e.toString())
+    }
+
+    private fun pickExtFile() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "*/*"
+        try {
+            startActivityForResult(i, 102)
+        } catch (e: Exception) {
+            toast("Pemilih file tidak tersedia")
+        }
+    }
+
+    private fun findZip(b: ByteArray): Int {
+        var i = 0
+        val lim = minOf(b.size - 4, 200000)
+        while (i <= lim) {
+            if (b[i] == 0x50.toByte() && b[i + 1] == 0x4B.toByte() &&
+                b[i + 2] == 0x03.toByte() && b[i + 3] == 0x04.toByte()) return i
+            i++
+        }
+        return -1
+    }
+
+    private fun installExt(uri: Uri) {
+        try {
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+            if (bytes.size > 30 * 1024 * 1024) {
+                toast("File terlalu besar")
+                return
+            }
+            val fname = (uri.lastPathSegment ?: "Ekstensi").substringAfterLast('/')
+            var name = fname
+            val scripts = JSONArray()
+            val zs = findZip(bytes)
+            if (zs >= 0) {
+                // .zip atau .crx: baca manifest.json lalu ambil content_scripts
+                val files = HashMap<String, ByteArray>()
+                val zis = ZipInputStream(ByteArrayInputStream(bytes, zs, bytes.size - zs))
+                var en = zis.nextEntry
+                while (en != null) {
+                    val n = en.name
+                    if (!en.isDirectory && (n.endsWith(".js") || n.endsWith(".css") || n.endsWith(".json"))) {
+                        files[n] = zis.readBytes()
+                    }
+                    zis.closeEntry()
+                    en = zis.nextEntry
+                }
+                zis.close()
+                val mp = files.keys.filter { it == "manifest.json" || it.endsWith("/manifest.json") }
+                    .minByOrNull { it.length }
+                if (mp == null) {
+                    toast("manifest.json tidak ditemukan")
+                    return
+                }
+                val base = mp.removeSuffix("manifest.json")
+                val m = JSONObject(String(files[mp]!!, Charsets.UTF_8).trimStart('\uFEFF'))
+                name = m.optString("name", fname)
+                if (name.startsWith("__MSG_")) name = fname
+                val cs = m.optJSONArray("content_scripts")
+                if (cs != null) {
+                    for (i in 0 until cs.length()) {
+                        val c = cs.getJSONObject(i)
+                        val js = StringBuilder()
+                        val css = StringBuilder()
+                        val ja = c.optJSONArray("js")
+                        if (ja != null) {
+                            for (k in 0 until ja.length()) {
+                                val b = files[base + ja.getString(k).removePrefix("/")]
+                                if (b != null) js.append(String(b, Charsets.UTF_8)).append("\n;\n")
+                            }
+                        }
+                        val ca = c.optJSONArray("css")
+                        if (ca != null) {
+                            for (k in 0 until ca.length()) {
+                                val b = files[base + ca.getString(k).removePrefix("/")]
+                                if (b != null) css.append(String(b, Charsets.UTF_8)).append("\n")
+                            }
+                        }
+                        val s = JSONObject()
+                        s.put("matches", c.optJSONArray("matches") ?: JSONArray())
+                        s.put("excludes", c.optJSONArray("exclude_matches") ?: JSONArray())
+                        s.put("js", js.toString())
+                        s.put("css", css.toString())
+                        scripts.put(s)
+                    }
+                }
+            } else {
+                // .user.js / .js: baca header ==UserScript==
+                val text = String(bytes, Charsets.UTF_8)
+                val matches = JSONArray()
+                val excludes = JSONArray()
+                var inHead = false
+                for (line in text.lines()) {
+                    val t = line.trim()
+                    if (t.contains("==UserScript==")) {
+                        inHead = true
+                        continue
+                    }
+                    if (t.contains("==/UserScript==")) break
+                    if (!inHead) continue
+                    val mm = Regex("^//\\s*@(\\S+)\\s+(.*)$").find(t) ?: continue
+                    val key = mm.groupValues[1]
+                    val v = mm.groupValues[2].trim()
+                    when (key) {
+                        "name" -> name = v
+                        "match", "include" -> matches.put(v)
+                        "exclude", "exclude-match" -> excludes.put(v)
+                    }
+                }
+                if (matches.length() == 0) matches.put("<all_urls>")
+                val s = JSONObject()
+                s.put("matches", matches)
+                s.put("excludes", excludes)
+                s.put("js", text)
+                s.put("css", "")
+                scripts.put(s)
+            }
+            if (scripts.length() == 0) {
+                toast("Tidak ada content script atau userscript di file ini")
+                return
+            }
+            val e = JSONObject()
+            e.put("id", System.currentTimeMillis().toString())
+            e.put("name", name)
+            e.put("enabled", true)
+            e.put("scripts", scripts)
+            saveExt(e)
+            loadExts()
+            toast("Terpasang: $name")
+        } catch (ex: Exception) {
+            toast("Gagal memasang: " + (ex.message ?: ""))
+        }
+    }
+
+    private fun glob(g: String, s: String): Boolean {
+        val sb = StringBuilder("^")
+        for (ch in g) {
+            if (ch == '*') sb.append(".*") else sb.append(Regex.escape(ch.toString()))
+        }
+        sb.append("$")
+        return try {
+            Regex(sb.toString(), RegexOption.IGNORE_CASE).matches(s)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun urlMatch(p: String, url: String): Boolean {
+        if (p.isEmpty()) return false
+        if (p == "<all_urls>") return url.startsWith("http://") || url.startsWith("https://")
+        if (p.length > 2 && p.startsWith("/") && p.endsWith("/")) {
+            return try {
+                Regex(p.substring(1, p.length - 1)).containsMatchIn(url)
+            } catch (e: Exception) {
+                false
+            }
+        }
+        val m = Regex("^(\\*|https?|file)://([^/]*)(/.*)$").find(p)
+        if (m == null) return glob(p, url)
+        val scheme = m.groupValues[1]
+        val host = m.groupValues[2].lowercase()
+        val path = m.groupValues[3]
+        val u = Uri.parse(url)
+        val us = u.scheme ?: return false
+        if (scheme == "*") {
+            if (us != "http" && us != "https") return false
+        } else if (scheme != us) {
+            return false
+        }
+        val uh = (u.host ?: "").lowercase()
+        if (host != "*") {
+            if (host.startsWith("*.")) {
+                val base = host.substring(2)
+                if (uh != base && !uh.endsWith(".$base")) return false
+            } else if (host != uh) {
+                return false
+            }
+        }
+        val up = (u.encodedPath ?: "/") + (if (u.encodedQuery != null) "?" + u.encodedQuery else "")
+        return glob(path, up)
+    }
+
+    private fun matchesAny(arr: JSONArray?, url: String): Boolean {
+        if (arr == null) return false
+        for (i in 0 until arr.length()) {
+            if (urlMatch(arr.optString(i), url)) return true
+        }
+        return false
+    }
+
+    private fun injectExts(w: WebView, url: String) {
+        if (!url.startsWith("http")) return
+        for (e in exts) {
+            if (!e.optBoolean("enabled", true)) continue
+            val arr = e.optJSONArray("scripts") ?: continue
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i) ?: continue
+                if (!matchesAny(s.optJSONArray("matches"), url)) continue
+                if (matchesAny(s.optJSONArray("excludes"), url)) continue
+                val css = s.optString("css", "")
+                if (css.isNotEmpty()) {
+                    w.evaluateJavascript(
+                        "(function(){var s=document.createElement('style');s.textContent=" +
+                            JSONObject.quote(css) +
+                            ";(document.head||document.documentElement).appendChild(s);})();", null)
+                }
+                val js = s.optString("js", "")
+                if (js.isNotEmpty()) {
+                    w.evaluateJavascript(
+                        "(function(){" + extShim + "try{\n" + js + "\n}catch(e){console.log(e)}})();", null)
+                }
+            }
+        }
+    }
+
+    private fun showExts() {
+        val (dlg, box) = newSheet()
+        val head = TextView(this)
+        head.text = "Ekstensi"
+        head.textSize = 18f
+        head.typeface = Typeface.DEFAULT_BOLD
+        head.setTextColor(Color.WHITE)
+        head.setPadding(dp(20), dp(10), dp(20), dp(6))
+        box.addView(head)
+        if (exts.isEmpty()) {
+            val info = TextView(this)
+            info.text = "Belum ada ekstensi.\nMendukung ekstensi Chrome berbasis content script (.zip / .crx) dan userscript (.user.js). Background script, popup, dan API chrome.* lengkap tidak didukung."
+            info.textSize = 13f
+            info.setTextColor(0xFF9E9E9E.toInt())
+            info.setPadding(dp(20), dp(4), dp(20), dp(12))
+            box.addView(info)
+        } else {
+            val list = LinearLayout(this)
+            list.orientation = LinearLayout.VERTICAL
+            for (e in exts) {
+                val on = e.optBoolean("enabled", true)
+                val row = LinearLayout(this)
+                row.orientation = LinearLayout.HORIZONTAL
+                row.gravity = Gravity.CENTER_VERTICAL
+                row.setPadding(dp(20), 0, dp(8), 0)
+                val tv = TextView(this)
+                tv.text = e.optString("name", "Ekstensi") + (if (on) "  (ON)" else "  (OFF)")
+                tv.maxLines = 1
+                tv.ellipsize = TextUtils.TruncateAt.END
+                tv.textSize = 16f
+                tv.gravity = Gravity.CENTER_VERTICAL
+                tv.setTextColor(if (on) 0xFF8AB4F8.toInt() else 0xFF777777.toInt())
+                row.addView(tv, LinearLayout.LayoutParams(0, MATCH, 1f))
+                row.setOnClickListener {
+                    e.put("enabled", !on)
+                    saveExt(e)
+                    dlg.dismiss()
+                    showExts()
+                }
+                val x = IconView(this, IconView.STOP)
+                x.setOnClickListener {
+                    File(extDir(), e.optString("id") + ".json").delete()
+                    loadExts()
+                    dlg.dismiss()
+                    showExts()
+                }
+                row.addView(x, LinearLayout.LayoutParams(dp(44), dp(44)))
+                list.addView(row, LinearLayout.LayoutParams(MATCH, dp(52)))
+            }
+            addScroll(box, list, exts.size * dp(52))
+        }
+        val add = TextView(this)
+        add.text = "+ Pasang ekstensi"
+        add.textSize = 16f
+        add.gravity = Gravity.CENTER
+        add.setTextColor(0xFF8AB4F8.toInt())
+        add.setOnClickListener {
+            dlg.dismiss()
+            pickExtFile()
+        }
+        box.addView(add, LinearLayout.LayoutParams(MATCH, dp(52)))
+        dlg.show()
     }
 
     // ---------- Ad block, UA dari file, cookies ----------
